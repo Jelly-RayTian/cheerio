@@ -112,6 +112,105 @@ describe('$(...)', () => {
       expect($('svg form').serializeArray()).toStrictEqual([]);
     });
 
+    it('() : should serialize controls of a form inside template contents', () => {
+      $ = cheerio.load(`
+        <template>
+          <form id="owner">
+            <input name="inside" value="1">
+            <input form="owner" name="named" value="2">
+          </form>
+          <input form="owner" name="sibling" value="3">
+        </template>
+        <input form="owner" name="outside" value="4">
+      `);
+
+      /*
+       * Template contents are a separate, unconnected tree: descendants
+       * belong to the form, but `form` attributes do not associate.
+       */
+      expect($('#owner').serializeArray()).toStrictEqual([
+        { name: 'inside', value: '1' },
+        { name: 'named', value: '2' },
+      ]);
+
+      // Htmlparser2 keeps template contents below the template element.
+      $ = cheerio.load(
+        '<template><form id="owner"><input name="inside" value="1"></form><input form="owner" name="sibling" value="2"></template>',
+        { xml: { xmlMode: false } },
+      );
+      expect($('#owner').serializeArray()).toStrictEqual([
+        { name: 'inside', value: '1' },
+      ]);
+    });
+
+    it('() : should not skip SVG template children or serialize foreign controls', () => {
+      $ = cheerio.load(
+        '<form id="owner"><svg><template></template><input name="foreign" value="1"></svg><input name="inside" value="2"></form><svg><input form="owner" name="named-foreign" value="3"></svg>',
+      );
+      $('svg template').append('<input name="in-template" value="4">');
+
+      /*
+       * Only HTML templates hold inert contents, and only HTML elements
+       * can be form controls.
+       */
+      expect($('#owner').serializeArray()).toStrictEqual([
+        { name: 'in-template', value: '4' },
+        { name: 'inside', value: '2' },
+      ]);
+    });
+
+    it('() : should not associate detached controls via the form attribute', () => {
+      $ = cheerio.load(`
+        <div id="wrap">
+          <form id="owner">
+            <input name="inside" value="1">
+            <input form="missing" name="fallback" value="2">
+          </form>
+          <input form="owner" name="outside" value="3">
+        </div>
+      `);
+      const $wrap = $('#wrap');
+      $wrap.remove();
+
+      /*
+       * Unconnected controls ignore the `form` attribute and fall back to
+       * their ancestor form, per the HTML form owner rules.
+       */
+      expect($wrap.find('#owner').serializeArray()).toStrictEqual([
+        { name: 'inside', value: '1' },
+        { name: 'fallback', value: '2' },
+      ]);
+
+      // A loaded fragment is the document tree, so association applies.
+      $ = cheerio.load(
+        '<form id="owner"><input name="inside" value="1"></form><input form="owner" name="outside" value="2">',
+        null,
+        false,
+      );
+      expect($('#owner').serializeArray()).toStrictEqual([
+        { name: 'inside', value: '1' },
+        { name: 'outside', value: '2' },
+      ]);
+    });
+
+    it('() : should serialize multiple forms in one call', () => {
+      $ = cheerio.load(`
+        <input form="second" name="before" value="1">
+        <form id="first"><input name="a" value="2"></form>
+        <input form="first" name="between" value="3">
+        <form id="second"><input name="b" value="4"></form>
+        <input form="second" name="after" value="5">
+      `);
+
+      expect($('form').serializeArray()).toStrictEqual([
+        { name: 'a', value: '2' },
+        { name: 'between', value: '3' },
+        { name: 'before', value: '1' },
+        { name: 'b', value: '4' },
+        { name: 'after', value: '5' },
+      ]);
+    });
+
     it('() : should find the nearest form after moving controls', () => {
       $ = cheerio.load(
         '<form id="outer"></form><form id="inner"><input name="nested" value="1"><input form="outer" name="named" value="2"></form><form id="deep"><input name="deep" value="4"></form>',

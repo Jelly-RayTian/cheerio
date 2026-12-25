@@ -1,4 +1,10 @@
-import { type AnyNode, type Element, isTag } from 'domhandler';
+import {
+  type AnyNode,
+  type Element,
+  isDocument,
+  isTag,
+  type ParentNode,
+} from 'domhandler';
 import type { Cheerio } from '../cheerio.js';
 import { htmlUri } from '../constants.js';
 
@@ -24,26 +30,69 @@ function isHtml(elem: Element): boolean {
 }
 
 /**
- * Get the controls that a form owns, in tree order, following the HTML form
- * owner rules: a control with a `form` attribute belongs to the first
- * element in tree order with that ID, if it is an HTML form, and to no form
- * otherwise (there is no fallback to the ancestor form); a control without
- * one belongs to its nearest HTML form ancestor. Controls associated with
- * the form through the `form` attribute may live outside it, so the whole
- * tree is searched when the form has an ID they could reference.
+ * Check whether an element is an HTML `template`, whose contents live in a
+ * separate, inert tree. Templates in foreign namespaces (e.g. SVG) are
+ * ordinary elements.
+ *
+ * @private
+ * @param elem - The element.
+ * @returns Whether the element is an HTML template.
+ */
+function isHtmlTemplate(elem: Element): boolean {
+  return elem.name === 'template' && isHtml(elem);
+}
+
+/**
+ * Find the root of the tree a form belongs to, without escaping template
+ * contents: with parse5 they sit under a document node below the template,
+ * with htmlparser2 directly below the template element.
  *
  * @private
  * @param form - The form.
- * @returns The controls of the form.
+ * @returns The tree root.
  */
-function getFormControls(form: Element): Element[] {
-  let root: AnyNode = form;
-  if (form.attribs['id']) {
-    while (root.parent) {
-      root = root.parent;
+function getTreeRoot(form: Element): AnyNode {
+  let root: ParentNode = form;
+  while (root.parent) {
+    if (isDocument(root) && isTag(root.parent) && isHtmlTemplate(root.parent)) {
+      // Parse5: root is the template contents document.
+      break;
     }
+    if (isTag(root.parent) && isHtmlTemplate(root.parent)) {
+      // Htmlparser2: the template element itself roots its contents.
+      root = root.parent;
+      break;
+    }
+    root = root.parent;
   }
+  return root;
+}
 
+/**
+ * Scan a tree once and group its HTML form controls by form owner,
+ * following the HTML form owner rules: a connected control with a `form`
+ * attribute belongs to the first element in tree order with that ID, if it
+ * is an HTML form, and to no form otherwise (there is no fallback to the
+ * ancestor form); any other control belongs to its nearest HTML form
+ * ancestor. Template contents are a separate tree and are not scanned, so
+ * controls in them only associate when the scan starts inside them.
+ *
+ * @private
+ * @param root - The tree to scan.
+ * @param forms - The forms to collect controls for.
+ * @param connected - Whether the tree is the loaded document or fragment.
+ *   Detached trees and template contents are unconnected, so their controls
+ *   ignore the `form` attribute.
+ * @returns Controls grouped by form, in tree order.
+ */
+function scanFormControls(
+  root: AnyNode,
+  forms: Set<Element>,
+  connected: boolean,
+): Map<Element, Element[]> {
+  const controlsByForm = new Map<Element, Element[]>(
+    [...forms].map((form) => [form, []]),
+  );
   const firstById = new Map<string, Element>();
   const candidates: { node: Element; ancestorForm: Element | null }[] = [];
   const stack: { node: AnyNode; ancestorForm: Element | null }[] = [
@@ -55,18 +104,25 @@ function getFormControls(form: Element): Element[] {
     let childAncestorForm = ancestorForm;
 
     if (isTag(node)) {
-      const { id } = node.attribs;
-      if (id && !firstById.has(id)) {
-        firstById.set(id, node);
-      }
-      if (node.name === 'form' && isHtml(node)) {
-        childAncestorForm = node;
-      } else if (submittableTags.has(node.name)) {
-        candidates.push({ node, ancestorForm });
-      }
-      // Template contents are in a separate tree and own no controls here.
-      if (node.name === 'template') {
-        continue;
+      /*
+       * A template element as scan root stands in for its contents, so it
+       * is not itself part of the tree being scanned.
+       */
+      const isContentsRoot = node === root && isHtmlTemplate(node);
+      if (!isContentsRoot) {
+        const { id } = node.attribs;
+        if (id && !firstById.has(id)) {
+          firstById.set(id, node);
+        }
+        if (node.name === 'form' && isHtml(node)) {
+          childAncestorForm = node;
+        } else if (submittableTags.has(node.name) && isHtml(node)) {
+          candidates.push({ node, ancestorForm });
+        }
+        // Template contents are in a separate tree and own no controls here.
+        if (isHtmlTemplate(node)) {
+          continue;
+        }
       }
     }
 
@@ -85,16 +141,63 @@ function getFormControls(form: Element): Element[] {
     }
   }
 
-  return candidates
-    .filter(({ node, ancestorForm }) => {
-      const ownerId = node.attribs['form'];
-      if (ownerId === undefined) {
-        return ancestorForm === form;
-      }
-      const owner = ownerId ? firstById.get(ownerId) : undefined;
-      return owner === form;
-    })
-    .map(({ node }) => node);
+  for (const { node, ancestorForm } of candidates) {
+    const ownerId = node.attribs['form'];
+    let owner: Element | null;
+    if (ownerId === undefined || !connected) {
+      owner = ancestorForm;
+    } else {
+      const named = ownerId ? firstById.get(ownerId) : undefined;
+      owner = named && named.name === 'form' && isHtml(named) ? named : null;
+    }
+    if (owner) {
+      controlsByForm.get(owner)?.push(node);
+    }
+  }
+
+  return controlsByForm;
+}
+
+/**
+ * Get the controls each form owns, sharing one scan per tree between all
+ * forms in it, so serializing many forms stays linear in the tree size.
+ *
+ * @private
+ * @param forms - The forms.
+ * @returns Controls grouped by form, in tree order.
+ */
+function getFormControls(forms: Element[]): Map<Element, Element[]> {
+  const formsByRoot = new Map<AnyNode, Element[]>();
+  for (const form of forms) {
+    const root = getTreeRoot(form);
+    const group = formsByRoot.get(root);
+    if (group) {
+      group.push(form);
+    } else {
+      formsByRoot.set(root, [form]);
+    }
+  }
+
+  const controlsByForm = new Map<Element, Element[]>();
+  for (const [root, group] of formsByRoot) {
+    /*
+     * Only the loaded document or fragment counts as connected; detached
+     * trees and template contents do not.
+     */
+    const connected = isDocument(root) && !root.parent;
+    const [only] = group;
+    /*
+     * A single form without an ID cannot be named by outside controls, so
+     * scanning its subtree is enough.
+     */
+    const scanRoot =
+      group.length === 1 && only && !only.attribs['id'] ? only : root;
+    const scanned = scanFormControls(scanRoot, new Set(group), connected);
+    for (const [form, controls] of scanned) {
+      controlsByForm.set(form, controls);
+    }
+  }
+  return controlsByForm;
 }
 
 /**
@@ -148,6 +251,19 @@ export function serializeArray<T extends AnyNode>(
   name: string;
   value: string;
 }[] {
+  /*
+   * Resolve the controls of all selected HTML forms up front, sharing one
+   * scan per tree between them.
+   */
+  const htmlForms = this.toArray().filter(
+    (elem): elem is T & Element =>
+      isTag(elem) && elem.name === 'form' && isHtml(elem),
+  );
+  const controlsByForm =
+    !this.options.xmlMode && htmlForms.length > 0
+      ? getFormControls(htmlForms)
+      : undefined;
+
   // Resolve all form elements from either forms or collections of form elements
   return this.map((_, elem) => {
     if (isTag(elem) && elem.name === 'form') {
@@ -155,7 +271,7 @@ export function serializeArray<T extends AnyNode>(
       if (this.options.xmlMode) {
         return this._make(elem).find(submittableSelector).toArray();
       }
-      return isHtml(elem) ? getFormControls(elem) : [];
+      return controlsByForm?.get(elem) ?? [];
     }
     return this._make(elem).filter(submittableSelector).toArray();
   })
